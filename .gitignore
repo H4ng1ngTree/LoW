@@ -1,0 +1,8 @@
+.vscode
+
+win32mods
+
+*.exe
+*.dll
+*.sym
+*.txt
