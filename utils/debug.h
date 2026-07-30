@@ -43,13 +43,29 @@ typedef struct _FunctionInfo {
     int offset;
 } FunctionInfo;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+extern int PrintDbgLog;
+int DbgLogImpl(const char* fmt, ...);
+
 FunctionInfo* FunctionInfo_New(void* addr, const char* fname, const char* mname, int offset);
 void FunctionInfo_Del(FunctionInfo* pThis);
 
 typedef struct _CONTEXT CONTEXT, *PCONTEXT;
 void DbgInit();
 ListEntry* GetStackTrace(PCONTEXT Context);
+ListEntry* GetCurrentStackTrace();
 void FreeStackTrace(ListEntry* StackTrace);
 void PrintStackTrace(ListEntry* StackTrace);
+void* DbgResolveSymbolFull(const char* symbolName);
+void* DbgResolveSymbol(const char* moduleName, const char* symbolName);
+
+#ifdef __cplusplus
+}
+#endif
+
+#define DbgLog(fmt, ...) DbgLogImpl("%s: " fmt, __func__, ##__VA_ARGS__)
 
 #endif

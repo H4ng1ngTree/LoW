@@ -1,8 +1,11 @@
 .vscode
 
+build
 win32mods
+test_elfs
 
 *.exe
 *.dll
 *.sym
-*.txt
+
+test.txt

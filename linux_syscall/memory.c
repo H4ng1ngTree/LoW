@@ -12,7 +12,9 @@
 #include <Windows.h>
 #include <winternl.h>
 
-#include "win32.h"
+#include "../utils/win32.h"
+#include "../utils/error.h"
+#include "../utils/debug.h"
 
 #define _TRANSERR(Err) RtlWin32ErrorToPosix(Err)
 
@@ -125,15 +127,20 @@ static DWORD RtlMmapProtToMapAccess(int prot) {
 
 void* sys_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
     VIRTUALALLOC_PARAMS params;
+    MEMORY_BASIC_INFORMATION mbi;
+    int result = 0;
+    LPVOID p = NULL;
+    HANDLE hFile = NULL, hMap = NULL;
     int ret = RtlMmapToVirtualAlloc(addr, length, prot, flags, &params);
+
     if (ret != MMAP_TO_VA_OK) {
-        errno = _TRANSERR(ERROR_INVALID_PARAMETER);
-        return NULL;
+        result = ERROR_INVALID_PARAMETER;
+        goto End;
     }
     
     if (params.need_file_mapping) {
-        HANDLE hFile = RtlPosixFdToHandle(fd);
-        HANDLE hMap = CreateFileMappingW(
+        hFile = RtlPosixFdToHandle(fd);
+        hMap = CreateFileMappingW(
             hFile,
             NULL,
             params.flProtect,
@@ -141,75 +148,178 @@ void* sys_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t off
             NULL
         );
         if (hMap == NULL) {
-            errno = _TRANSERR(GetLastError());
-            return NULL;
+            result = GetLastError();
+            goto End;
         }
         
-        LPVOID p = MapViewOfFile(hMap, RtlMmapProtToMapAccess(prot), 0, offset, params.dwSize);
+        p = MapViewOfFile(hMap, RtlMmapProtToMapAccess(prot), 0, offset, params.dwSize);
         CloseHandle(hMap);
         if (p == NULL) {
-            errno = _TRANSERR(GetLastError());
-            return NULL;
+            result = GetLastError();
+            goto End;
         }
         return p;
     } else {
-        LPVOID p = VirtualAlloc(
+        if (flags & MAP_FIXED) {
+            // Special Handling fixed map
+            DbgLog("Handling Fixed mmap: %p\n", params.lpAddress);
+
+            if (VirtualQuery(params.lpAddress, &mbi, sizeof(mbi))) {
+                if (mbi.Type == MEM_PRIVATE) {
+                    // Unmap it
+                    ret = VirtualFree(params.lpAddress, params.dwSize, MEM_DECOMMIT);
+                    if (!ret) {
+                        DbgLog("VirtualFree fail, LastError = %lu\n", GetLastError());
+                    }
+
+                    params.flAllocationType &= ~MEM_RESERVE;
+                }
+            }
+        }
+
+        p = VirtualAlloc(
             params.lpAddress,
             params.dwSize,
             params.flAllocationType,
             params.flProtect
         );
         if (!p) {
-            errno = _TRANSERR(GetLastError());
-            return NULL;
+            result = GetLastError();
+            goto End;
         }
         return p;
     }
     
-    return NULL;
+End:
+    return (void*)(unsigned long long)(-RtlWin32ErrorToPosix(result));
 }
 
 int sys_mprotect(void* addr, size_t size, int prot) {
+    int result = 0;
+    DWORD oldProtect = 0;
+    WINBOOL ret = 0;
     DWORD protect = RtlMmapProtToPageProtect(prot);
     if (protect == -1) {
-        errno = _TRANSERR(ERROR_INVALID_PARAMETER);
-        return -1;
+        result = ERROR_INVALID_PARAMETER;
+        goto End;
     }
     
-    DWORD oldProtect = 0;
-    WINBOOL ret = VirtualProtect(addr, size, protect, &oldProtect);
+    ret = VirtualProtect(addr, size, protect, &oldProtect);
     if (!ret) {
-        errno = _TRANSERR(GetLastError());
-        return -1;
+        result = GetLastError();
+        goto End;
     }
-    return 0;
+
+End:
+    return -RtlWin32ErrorToPosix(result);
 }
 
 int sys_munmap(void* addr, size_t length) {
+    int result = 0;
+    WINBOOL ret = 0;
     MEMORY_BASIC_INFORMATION info;
     if (!VirtualQuery(addr, &info, sizeof(info))) {
-        errno = _TRANSERR(GetLastError());
-        return -1;
+        result = GetLastError();
+        goto End;
     }
 
     if (info.Type & MEM_MAPPED) {
         // Mapping from file
-        WINBOOL ret = UnmapViewOfFile(addr);
+        ret = UnmapViewOfFile(addr);
         if (!ret) {
-            errno = _TRANSERR(GetLastError());
-            return -1;
+            result = GetLastError();
+            goto End;
         }
         return 0;
     } else {
         // Normal
-        WINBOOL ret = VirtualFree(addr, 0, MEM_RELEASE);
+        ret = VirtualFree(addr, 0, MEM_RELEASE);
         if (!ret) {
-            errno = _TRANSERR(GetLastError());
-            return -1;
+            result = GetLastError();
+            goto End;
         }
         return 0;
     }
-    return -1;
+
+End:
+    return -RtlWin32ErrorToPosix(result);
+}
+
+struct {
+    CRITICAL_SECTION Cs;
+    PVOID Base;
+    PVOID Top;
+    SIZE_T ReservedSize;
+} HeapArena;
+
+static void InitHeapRequired() {
+    static BOOL Inited;
+    if (!Inited) {
+        InitializeCriticalSection(&HeapArena.Cs);
+        EnterCriticalSection(&HeapArena.Cs);
+
+        HeapArena.ReservedSize = 4 * 1024 * 1024 * (SIZE_T)1024;
+        HeapArena.Base = VirtualAlloc(
+            NULL,
+            HeapArena.ReservedSize,
+            MEM_RESERVE,
+            PAGE_READWRITE
+        );
+
+        HeapArena.Top = HeapArena.Base;
+
+        Inited = TRUE;
+        LeaveCriticalSection(&HeapArena.Cs);
+    }
+    
+}
+
+void* sys_brk(void* brk) {
+    InitHeapRequired();
+    PVOID p = NULL;
+    WINBOOL ret = 0;
+    PVOID OldTop = HeapArena.Top;
+    SIZE_T Size = 0;
+
+    EnterCriticalSection(&HeapArena.Cs);
+
+    if (!brk) {
+        goto End;
+    }
+    
+    if ((uint64_t)brk > (uint64_t)OldTop) {
+        Size = (PBYTE)brk - (PBYTE)OldTop;
+
+        p = VirtualAlloc(
+            OldTop,
+            Size,
+            MEM_COMMIT,
+            PAGE_READWRITE
+        );
+
+        if (!p) {
+            goto End;
+        }
+        
+        HeapArena.Top = brk;
+    } else if ((uint64_t)brk < (uint64_t)OldTop) {
+        Size = (PBYTE)OldTop - (PBYTE)brk;
+        ret = VirtualFree(
+            brk,
+            Size,
+            MEM_DECOMMIT
+        );
+
+        if (!ret) {
+            goto End;
+        }
+        
+        HeapArena.Top = brk;
+    }
+    
+End:
+    LeaveCriticalSection(&HeapArena.Cs);
+    return HeapArena.Top;
 }
 
 #endif

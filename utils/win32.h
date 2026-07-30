@@ -12,10 +12,6 @@
 
 #include <Windows.h>
 
-inline static int RtlWin32ErrorToPosix(DWORD Error) {
-    return Error;
-}
-
 HANDLE RtlPosixFdToHandle(int fd);
 
 #endif

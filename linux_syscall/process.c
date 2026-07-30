@@ -12,11 +12,14 @@
 #include <Windows.h>
 #include <winternl.h>
 
-#include "wininternals.h"
+#include "../utils/wininternals.h"
 
-#include "win32.h"
+#include "../utils/win32.h"
+#include "../utils/error.h"
+#include "../utils/debug.h"
 
 #include <stdio.h>
+#include <wchar.h>
 
 #define _TRANSERR(Err) RtlWin32ErrorToPosix(Err)
 
@@ -28,7 +31,7 @@ pid_t sys_getppid(void) {
     PROCESS_BASIC_INFORMATION info = {0};
     ULONG retLength = 0;
 
-    NTSTATUS Status = NtQueryInformationProcess(
+    NtQueryInformationProcess(
         GetCurrentProcess(),
         ProcessBasicInformation,
         &info,
@@ -39,13 +42,20 @@ pid_t sys_getppid(void) {
     return (pid_t)info.InheritedFromUniqueProcessId;
 }
 
-void sys_exit(int status) {
+int sys_exit(int status) {
     ExitProcess((UINT)status);
+    return 0;
+}
+
+int sys_exit_group(int status) {
+    ExitProcess((UINT)status);
+    return 0;
 }
 
 int sys_kill(pid_t pid, int sig) {
     int result = 0;
     HANDLE hProcess = NULL;
+    WINBOOL ret = 0;
     
     hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
     if (hProcess == NULL) {
@@ -53,7 +63,7 @@ int sys_kill(pid_t pid, int sig) {
         goto End;
     }
     
-    WINBOOL ret = TerminateProcess(hProcess, (UINT)sig);
+    ret = TerminateProcess(hProcess, (UINT)sig);
     if (!ret) {
         result = -RtlWin32ErrorToPosix(GetLastError());
         goto End;
@@ -137,6 +147,11 @@ typedef NTSTATUS (*PfnRtlCloneUserProcessT)(
 #define RTL_CLONE_PROCESS_FLAGS_NO_SYNCHRONIZE   0x00000004
 
 #define STATUS_PROCESS_CLONED ((NTSTATUS)0x00000129)
+#ifndef STATUS_ENTRYPOINT_NOT_FOUND
+#define STATUS_ENTRYPOINT_NOT_FOUND ((NTSTATUS)0xC0000139)
+#endif
+
+#define BASESRV_SERVERDLL_INDEX 1
 
 static void FixStdIo() {
     FreeConsole();
@@ -151,23 +166,257 @@ static inline PPEB_FULL NtCurrentPeb() {
     return (PPEB_FULL)((PTEB_FULL)NtCurrentTeb())->ProcessEnvironmentBlock;
 }
 
-void FixCSRShareMemory(DWORD ParentPid) {
-    PPEB_FULL pPeb = NtCurrentPeb();
-    void* base = pPeb->ReadOnlySharedMemoryBase;
-    size_t size = 20 * 1024;
-    printf("%s: ReadOnlySharedMemoryBase = %p\n", __func__, pPeb->ReadOnlySharedMemoryBase);
+typedef NTSTATUS (NTAPI *PFN_CsrClientConnectToServer)(
+    PCWSTR ObjectDirectory,
+    ULONG ServerDllIndex,
+    PVOID ConnectionInformation,
+    ULONG ConnectionInformationLength,
+    PBOOLEAN ServerToServerCall
+);
 
-    LPVOID AllocBase = VirtualAlloc(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    printf("%s: AllocBase = %p\n", __func__, AllocBase);
+typedef struct _CSR_RECONNECT_SYMBOLS {
+    PVOID  *CsrServerApiRoutine;
+    BYTE   *CsrClientProcess;
+    BYTE   *CsrInitOnceDone;
+    PUNICODE_STRING CsrPortName;
+    HANDLE *CsrPortHandle;
+    PVOID  *CsrPortHeap;
+    ULONG  *CsrPortBaseTag;
+    PVOID  *CsrHeap;
+    ULONG_PTR *CsrPortMemoryRemoteDelta;
+    PVOID  *CsrProcessId;
+    PVOID  *BaseStaticServerData;
+} CSR_RECONNECT_SYMBOLS;
 
-    size_t copySize = 0;
-    HANDLE hParent = OpenProcess(PROCESS_VM_READ, FALSE, ParentPid);
-    ReadProcessMemory(hParent, base, base, size, &copySize);
-    printf("%s: Copy bytes = %llu\n", __func__, copySize);
+static CSR_RECONNECT_SYMBOLS g_CsrReconnectSymbols;
+static BOOL g_CsrReconnectSymbolsReady;
 
-    DWORD oldProtect;
-    VirtualProtect(base, size, PAGE_READONLY, &oldProtect);
-    CloseHandle(hParent);
+static void CsrWriteMemory(void* dst, const void* src, SIZE_T size) {
+    if (!dst || !src || !size) {
+        return;
+    }
+
+    size_t written = 0;
+    WriteProcessMemory(
+        GetCurrentProcess(),
+        dst,
+        src,
+        size,
+        &written
+    );
+}
+
+static void CsrWritePtr(PVOID* dst, PVOID value) {
+    CsrWriteMemory(dst, &value, sizeof(value));
+}
+
+static void CsrWriteHandle(HANDLE* dst, HANDLE value) {
+    CsrWriteMemory(dst, &value, sizeof(value));
+}
+
+static void CsrWriteByte(BYTE* dst, BYTE value) {
+    CsrWriteMemory(dst, &value, sizeof(value));
+}
+
+static void CsrWriteUlong(ULONG* dst, ULONG value) {
+    CsrWriteMemory(dst, &value, sizeof(value));
+}
+
+static void CsrWriteUlongPtr(ULONG_PTR* dst, ULONG_PTR value) {
+    CsrWriteMemory(dst, &value, sizeof(value));
+}
+
+#define CsrWriteAuto(Dst, Value) CsrWriteMemory(Dst, &Value, sizeof(Value))
+
+static void* CsrResolveRequired(const char* moduleName, const char* symbolName) {
+    void* p = DbgResolveSymbol(moduleName, symbolName);
+    if (!p) {
+        DbgLog("missing %s!%s, gle=%lu\n", moduleName, symbolName, GetLastError());
+    } else {
+        HMODULE mod = GetModuleHandleA(moduleName);
+        char dllName[MAX_PATH];
+        if (!mod) {
+            snprintf(dllName, sizeof(dllName), "%s.dll", moduleName);
+            mod = GetModuleHandleA(dllName);
+        }
+        DbgLog("%s!%s = %p, rva = 0x%llx\n",
+               moduleName,
+               symbolName,
+               p,
+               mod ? (unsigned long long)((ULONG_PTR)p - (ULONG_PTR)mod) : 0ULL);
+    }
+    return p;
+}
+
+static BOOL CsrResolveReconnectSymbols(CSR_RECONNECT_SYMBOLS* s) {
+    ZeroMemory(s, sizeof(*s));
+
+    s->CsrServerApiRoutine      = (PVOID*)CsrResolveRequired("ntdll", "CsrServerApiRoutine");
+    s->CsrClientProcess         = (BYTE*)  CsrResolveRequired("ntdll", "CsrClientProcess");
+    s->CsrInitOnceDone          = (BYTE*)  CsrResolveRequired("ntdll", "CsrInitOnceDone");
+    s->CsrPortName              = (PUNICODE_STRING)CsrResolveRequired("ntdll", "CsrPortName");
+    s->CsrPortHandle            = (HANDLE*)CsrResolveRequired("ntdll", "CsrPortHandle");
+    s->CsrPortHeap              = (PVOID*) CsrResolveRequired("ntdll", "CsrPortHeap");
+    s->CsrPortBaseTag           = (ULONG*) CsrResolveRequired("ntdll", "CsrPortBaseTag");
+    s->CsrHeap                  = (PVOID*) CsrResolveRequired("ntdll", "CsrHeap");
+    s->CsrPortMemoryRemoteDelta = (ULONG_PTR*)CsrResolveRequired("ntdll", "CsrPortMemoryRemoteDelta");
+    s->CsrProcessId             = (PVOID*) CsrResolveRequired("ntdll", "CsrProcessId");
+    s->BaseStaticServerData     = (PVOID*) CsrResolveRequired("kernelbase", "BaseStaticServerData");
+
+    return s->CsrServerApiRoutine &&
+           s->CsrClientProcess &&
+           s->CsrInitOnceDone &&
+           s->CsrPortName &&
+           s->CsrPortHandle &&
+           s->CsrPortHeap &&
+           s->CsrPortBaseTag &&
+           s->CsrHeap &&
+           s->CsrPortMemoryRemoteDelta &&
+           s->CsrProcessId &&
+           s->BaseStaticServerData;
+}
+
+static BOOL CsrPrepareReconnectSymbols(void) {
+    if (g_CsrReconnectSymbolsReady) {
+        return TRUE;
+    }
+
+    g_CsrReconnectSymbolsReady = CsrResolveReconnectSymbols(&g_CsrReconnectSymbols);
+    DbgLog("ready=%u\n", (unsigned)g_CsrReconnectSymbolsReady);
+    return g_CsrReconnectSymbolsReady;
+}
+
+static void* CsrLocalizeServerPointer(void* serverPtr) {
+    PPEB_FULL peb = NtCurrentPeb();
+    ULONG_PTR remoteBase = (ULONG_PTR)peb->CsrServerReadOnlySharedMemoryBase;
+    ULONG_PTR localBase = (ULONG_PTR)peb->ReadOnlySharedMemoryBase;
+    ULONG_PTR ptr = (ULONG_PTR)serverPtr;
+
+    if (!ptr || !remoteBase || !localBase) {
+        return serverPtr;
+    }
+
+    return (void*)(localBase + (ptr - remoteBase));
+}
+
+static void FixBaseStaticServerData(CSR_RECONNECT_SYMBOLS* s) {
+    PPEB_FULL peb = NtCurrentPeb();
+    void* serverBaseStaticServerData = NULL;
+    void* localBaseStaticServerData = NULL;
+
+    if (peb->ReadOnlyStaticServerData) {
+        serverBaseStaticServerData = peb->ReadOnlyStaticServerData[BASESRV_SERVERDLL_INDEX];
+        localBaseStaticServerData = CsrLocalizeServerPointer(serverBaseStaticServerData);
+    }
+
+    if (localBaseStaticServerData) {
+        CsrWritePtr(s->BaseStaticServerData, localBaseStaticServerData);
+    }
+
+    DbgLog("ROBase=%p, CsrServerRO=%p, StaticTable=%p, server=%p, local=%p, KernelBaseGlobal=%p\n",
+           peb->ReadOnlySharedMemoryBase,
+           (void*)(ULONG_PTR)peb->CsrServerReadOnlySharedMemoryBase,
+           peb->ReadOnlyStaticServerData,
+           serverBaseStaticServerData,
+           localBaseStaticServerData,
+           s->BaseStaticServerData ? *s->BaseStaticServerData : NULL);
+}
+
+static void CsrGetObjectDirectory(CSR_RECONNECT_SYMBOLS* s, WCHAR* out, SIZE_T cchOut) {
+    static const WCHAR apiPortSuffix[] = L"\\ApiPort";
+    SIZE_T suffixChars = sizeof(apiPortSuffix) / sizeof(apiPortSuffix[0]) - 1;
+    SIZE_T chars = 0;
+
+    if (!out || !cchOut) {
+        return;
+    }
+
+    lstrcpynW(out, L"\\Windows", (int)cchOut);
+
+    if (!s || !s->CsrPortName || !s->CsrPortName->Buffer || !s->CsrPortName->Length) {
+        return;
+    }
+
+    chars = s->CsrPortName->Length / sizeof(WCHAR);
+    if (chars >= suffixChars &&
+        _wcsnicmp(s->CsrPortName->Buffer + chars - suffixChars, apiPortSuffix, suffixChars) == 0) {
+        chars -= suffixChars;
+    }
+
+    if (chars >= cchOut) {
+        chars = cchOut - 1;
+    }
+
+    memcpy(out, s->CsrPortName->Buffer, chars * sizeof(WCHAR));
+    out[chars] = 0;
+}
+
+static NTSTATUS ReconnectCsr(void) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    PFN_CsrClientConnectToServer CsrClientConnectToServer = NULL;
+    CSR_RECONNECT_SYMBOLS* sym = &g_CsrReconnectSymbols;
+    WCHAR objectDirectory[MAX_PATH];
+    ULONGLONG connectInfo = 0;
+    BOOLEAN serverToServerCall = FALSE;
+    NTSTATUS status;
+
+    if (!ntdll) {
+        return STATUS_ENTRYPOINT_NOT_FOUND;
+    }
+
+    CsrClientConnectToServer = (PFN_CsrClientConnectToServer)GetProcAddress(ntdll, "CsrClientConnectToServer");
+    if (!CsrClientConnectToServer) {
+        return STATUS_ENTRYPOINT_NOT_FOUND;
+    }
+
+    if (!g_CsrReconnectSymbolsReady) {
+        return STATUS_ENTRYPOINT_NOT_FOUND;
+    }
+
+    DbgLog("Old PortHandle=%p, PortHeap=%p, CsrHeap=%p\n",
+           sym->CsrPortHandle ? *sym->CsrPortHandle : NULL,
+           sym->CsrPortHeap ? *sym->CsrPortHeap : NULL,
+           sym->CsrHeap ? *sym->CsrHeap : NULL);
+
+    CsrGetObjectDirectory(sym, objectDirectory, sizeof(objectDirectory) / sizeof(objectDirectory[0]));
+    DbgLog("ObjectDirectory=%ls\n", objectDirectory);
+
+    if (sym->CsrPortHandle && *sym->CsrPortHandle) {
+        CloseHandle(*sym->CsrPortHandle);
+    }
+
+    CsrWritePtr(sym->CsrServerApiRoutine, NULL);
+    CsrWriteByte(sym->CsrClientProcess, 0);
+    CsrWriteByte(sym->CsrInitOnceDone, 0);
+    CsrWriteHandle(sym->CsrPortHandle, NULL);
+    CsrWritePtr(sym->CsrPortHeap, NULL);
+    CsrWriteUlong(sym->CsrPortBaseTag, 0);
+    CsrWritePtr(sym->CsrHeap, NtCurrentPeb()->ProcessHeap);
+    CsrWriteUlongPtr(sym->CsrPortMemoryRemoteDelta, 0);
+    CsrWritePtr(sym->CsrProcessId, NULL);
+
+    status = CsrClientConnectToServer(
+        objectDirectory,
+        BASESRV_SERVERDLL_INDEX,
+        &connectInfo,
+        sizeof(connectInfo),
+        &serverToServerCall
+    );
+
+    DbgLog("CsrClientConnectToServer status=0x%08X, ServerToServer=%u\n",
+           (unsigned)status,
+           (unsigned)serverToServerCall);
+    DbgLog("new PortHandle=%p, PortHeap=%p, CsrHeap=%p, RemoteDelta=0x%llx\n",
+           sym->CsrPortHandle ? *sym->CsrPortHandle : NULL,
+           sym->CsrPortHeap ? *sym->CsrPortHeap : NULL,
+           sym->CsrHeap ? *sym->CsrHeap : NULL,
+           sym->CsrPortMemoryRemoteDelta ? (unsigned long long)*sym->CsrPortMemoryRemoteDelta : 0ULL);
+
+    if (NT_SUCCESS(status)) {
+        FixBaseStaticServerData(sym);
+    }
+
+    return status;
 }
 
 pid_t sys_fork(void) {
@@ -177,7 +426,7 @@ pid_t sys_fork(void) {
         pRtlCloneUserProcess = (PfnRtlCloneUserProcessT)GetProcAddress(hNtdll, "RtlCloneUserProcess");
     }
 
-    DWORD ParentPid = GetCurrentProcessId();
+    CsrPrepareReconnectSymbols();
 
     RTL_USER_PROCESS_INFORMATION info = {0};
     info.Length = sizeof(info);
@@ -191,7 +440,7 @@ pid_t sys_fork(void) {
 
     if (Status == STATUS_PROCESS_CLONED) {
         FixStdIo();
-        FixCSRShareMemory(ParentPid);
+        ReconnectCsr();
         return 0;
     }
     
@@ -209,6 +458,8 @@ pid_t sys_waitpid(pid_t pid, int *wstatus, int options) {
         return _TRANSERR(ERROR_NOT_SUPPORTED);
     }
     
+    DWORD exitcode = 0;
+    DWORD ret = 0;
     pid_t result = -1;
     HANDLE hProcess = NULL;
     DWORD timeout = INFINITE;
@@ -222,7 +473,7 @@ pid_t sys_waitpid(pid_t pid, int *wstatus, int options) {
         goto End;
     }
     
-    DWORD ret = WaitForSingleObject(hProcess, timeout);
+    ret = WaitForSingleObject(hProcess, timeout);
     
     if (ret == WAIT_TIMEOUT) {
         result = 0;
@@ -230,8 +481,8 @@ pid_t sys_waitpid(pid_t pid, int *wstatus, int options) {
     
     if (ret == WAIT_OBJECT_0) {
         if (wstatus) {
-            DWORD exitcode = 0;
             GetExitCodeProcess(hProcess, &exitcode);
+            DbgLog("Pid: %d, ExitCode: %lu\n", pid, exitcode);
             *wstatus = ENCODE_EXIT(exitcode);
         }
         result = pid;
@@ -441,8 +692,6 @@ static LPWSTR RtlEnvpToEnvironment(LPWSTR* envp) {
     return env;
 }
 
-#include "debug.h"
-
 LONG VectoredExceptionHandler(EXCEPTION_POINTERS *ExceptionInfo) {
     if (ExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         ListEntry* trace = GetStackTrace(ExceptionInfo->ContextRecord);
@@ -460,82 +709,49 @@ int sys_execve(const char *path, char *const argv[], char *const envp[]) {
     LPWSTR* envpW = NULL;
     int result = 0;
     
-    // if (path) {
-    //     pathW = RtlUtf8ToWide(path);
-    // }
+    if (path) {
+        pathW = RtlUtf8ToWide(path);
+    }
     
-    // if (argv) {
-    //     argvW = RtlStrvToStrvW(argv);
-    //     cmdLine = RtlArgvToCmdLine(argvW[0], argvW);
-    // } else {
-    //     cmdLine = pathW;
-    // }
+    if (argv) {
+        argvW = RtlStrvToStrvW(argv);
+        cmdLine = RtlArgvToCmdLine(argvW[0], argvW);
+    } else {
+        cmdLine = pathW;
+    }
     
-    // if (envp) {
-    //     envpW = RtlStrvToStrvW(envp);
-    //     environment = RtlEnvpToEnvironment(envpW);
-    // }
+    if (envp) {
+        envpW = RtlStrvToStrvW(envp);
+        environment = RtlEnvpToEnvironment(envpW);
+    }
 
-    // STARTUPINFOW si;
-    // PROCESS_INFORMATION pi;
-    // ZeroMemory(&si, sizeof(si));
-    // ZeroMemory(&pi, sizeof(pi));
-    // si.cb =sizeof(si);
-
-    // WINBOOL ret = CreateProcessW(
-    //     pathW,
-    //     cmdLine,
-    //     NULL,
-    //     NULL,
-    //     TRUE,
-    //     0,
-    //     environment,
-    //     NULL,
-    //     &si,
-    //     &pi
-    // );
-
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
+    DWORD exitCode = 0;
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     si.cb =sizeof(si);
 
-    char commandLine[] = "C:\\Windows\\system32\\calc.exe";
-
-    printf("Path: %s\n", path);
-
-    DbgInit();
-    AddVectoredExceptionHandler(1, VectoredExceptionHandler);
-
-    WINBOOL ret = CreateProcessA(
-        path,
-        commandLine,
+    WINBOOL ret = CreateProcessW(
+        pathW,
+        cmdLine,
         NULL,
         NULL,
         TRUE,
         0,
-        NULL,
+        environment,
         NULL,
         &si,
         &pi
     );
 
-    RemoveVectoredExceptionHandler(VectoredExceptionHandler);
-
-    printf("CreateProcess\n");
-
     if (!ret) {
         result = -_TRANSERR(GetLastError());
-        printf("Last error: %d\n", -result);
         goto End;
-    } else {
-        printf("CreateProcess Success.\n");
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     
-    DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     ExitProcess(exitCode);
     for(;;) {}
@@ -549,3 +765,5 @@ End:
 }
 
 #endif
+
+

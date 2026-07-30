@@ -4,8 +4,8 @@
 #include "linux_defs.h"
 
 /* file */
-size_t read(int fd, char* buf, size_t count);
-size_t write(int fd, const char* buf, size_t count);
+ssize_t read(int fd, char* buf, size_t count);
+ssize_t write(int fd, const char* buf, size_t count);
 int open(const char* filename, int flags, int mode);
 int close(int fd);
 off_t lseek(int fd, off_t offset, int whence);
@@ -14,6 +14,8 @@ int chdir(const char *path);
 char* getcwd(char *buf, unsigned long size);
 int rename(const char *oldpath, const char *newpath);
 int unlink(const char *path);
+int chmod(const char *path, unsigned mode);
+int access(const char *path, int mode);
 
 /* process */
 pid_t getpid(void);

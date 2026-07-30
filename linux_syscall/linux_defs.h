@@ -2,6 +2,7 @@
 #define LINUX_DEFS
 
 typedef unsigned long long size_t;
+typedef long long ssize_t;
 typedef long off_t;
 typedef int pid_t;
 typedef long long time_t;
@@ -74,6 +75,27 @@ typedef int socklen_t;
 #define SEEK_SET 0  /* 从文件开头开始 */
 #define SEEK_CUR 1  /* 从当前位置开始 */
 #define SEEK_END 2  /* 从文件末尾开始 */
+
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+
+#ifndef EACCES
+#define EACCES 13
+#endif
+#ifndef ENOENT
+#define ENOENT 2
+#endif
+#ifndef EINVAL
+#define EINVAL 22
+#endif
+#ifndef ENOTTY
+#define ENOTTY 25
+#endif
+#ifndef ENOSYS
+#define ENOSYS 38
+#endif
 
 
 /* ============================================================
@@ -185,5 +207,23 @@ typedef int socklen_t;
 
 /* 被 SIGCONT 恢复 */
 #define ENCODE_CONTINUED() W_CONTINUED
+
+// Arch prctl
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+
+// Timer
+#define CLOCK_REALTIME            0
+#define CLOCK_MONOTONIC           1
+#define CLOCK_PROCESS_CPUTIME_ID  2
+#define CLOCK_THREAD_CPUTIME_ID   3
+#define CLOCK_MONOTONIC_RAW       4
+#define CLOCK_REALTIME_COARSE     5
+#define CLOCK_MONOTONIC_COARSE    6
+#define CLOCK_BOOTTIME            7
+
+#ifndef EFAULT
+#define EFAULT 14
+#endif
 
 #endif

@@ -13,7 +13,8 @@
 #include <winsock.h>
 #include <Windows.h>
 
-#include "win32.h"
+#include "../utils/win32.h"
+#include "../utils/error.h"
 
 #define _TRANSERR(Err) RtlWin32ErrorToPosix(Err)
 
@@ -28,12 +29,16 @@ static inline void RtlWSAStartUpIfNeed() {
 
 #define SOCKET_FORWARD(Expr) \
     int r = Expr; \
-    errno = WSAGetLastError(); \
+    if (r < 0) { \
+        return -WSAGetLastError();\
+    } \
     return r;
 
 #define SOCKET_SIZET_FORWARD(Expr) \
-    size_t r = Expr; \
-    errno = WSAGetLastError(); \
+    ssize_t r = Expr; \
+    if (r < 0) { \
+        return (ssize_t)-WSAGetLastError();\
+    } \
     return r;
 
 int sys_socket(int domain, int type, int protocol) {
@@ -82,8 +87,7 @@ size_t sys_recvfrom(int sockfd, void* buf, size_t size, int flags, struct sockad
 }
 
 size_t sys_recvmsg(int sockfd, struct msghdr *msg, int flags) {
-    errno = _TRANSERR(ERROR_NOT_SUPPORTED);
-    return (size_t)-1;
+    return (size_t)-_TRANSERR(ERROR_NOT_SUPPORTED);
 }
 
 size_t sys_send(int sockfd, const void* buf, size_t size, int flags) {
@@ -95,8 +99,7 @@ size_t sys_sendto(int sockfd, const void* buf, size_t size, int flags, const str
 }
 
 size_t sys_sendmsg(int sockfd, const struct msghdr *msg, int flags) {
-    errno = _TRANSERR(ERROR_NOT_SUPPORTED);
-    return (size_t)-1;
+    return (size_t)-_TRANSERR(ERROR_NOT_SUPPORTED);
 }
 
 #endif

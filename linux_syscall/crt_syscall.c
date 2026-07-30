@@ -7,9 +7,9 @@
 #include <string.h>
 
 #define SYSCALL_FORWARD(Name, ...) \
-    int r = sys_##Name(__VA_ARGS__); \
+    long long r = (long long)sys_##Name(__VA_ARGS__); \
     if (r < 0 && r > -MAX_ERRNO) { \
-        errno = -r; \
+        errno = (int)-r; \
         return -1;\
     } \
     return r;
@@ -17,11 +17,11 @@
 #define SOCKET_FORWARD(Expr) return sys_##Expr;
 
 /* file */
-size_t read(int fd, char* buf, size_t count) {
+ssize_t read(int fd, char* buf, size_t count) {
     SYSCALL_FORWARD(read, fd, buf, count);
 }
 
-size_t write(int fd, const char* buf, size_t count) {
+ssize_t write(int fd, const char* buf, size_t count) {
     SYSCALL_FORWARD(write, fd, buf, count);
 }
 
@@ -67,6 +67,14 @@ int unlink(const char *path) {
     SYSCALL_FORWARD(unlink, path);
 }
 
+int chmod(const char *path, unsigned mode) {
+    SYSCALL_FORWARD(chmod, path, mode);
+}
+
+int access(const char *path, int mode) {
+    SYSCALL_FORWARD(access, path, mode);
+}
+
 /* process */
 pid_t getpid(void) {
     SYSCALL_FORWARD(getpid);
@@ -88,7 +96,7 @@ int kill(pid_t pid, int sig) {
 #ifdef _WIN32
 
 // Cover CRT IO Functions
-static int crt_vdprintf_sys(int fd, const char *fmt, va_list ap) {
+static int crt_vdprintf(int fd, const char *fmt, va_list ap) {
     va_list ap1, ap2;
     va_copy(ap1, ap);
     va_copy(ap2, ap);
@@ -107,10 +115,57 @@ static int crt_vdprintf_sys(int fd, const char *fmt, va_list ap) {
     free(buf);
     return n;
 }
+
+static int crt_vdscanf(int fd, const char* fmt, va_list ap) {
+    const size_t bufsiz = BUFSIZ;
+    const size_t readsiz = bufsiz - 1;
+    size_t pos = 0;
+    size_t size = 512;
+    char* total = (char*)calloc(size, 1);
+    char* buf = (char*)calloc(bufsiz, 1);
+
+    while (1) {
+        ssize_t rr = read(fd, buf, readsiz);
+        if (rr < 0) {
+            free(total);
+            free(buf);
+            return EOF;
+        }
+
+        size_t r = (size_t)rr;
+        buf[r] = 0;
+        
+        if (pos + r >= size) {
+            size *= 2;
+            total = (char*)realloc(total, size);
+        }
+        
+        memcpy(&total[pos], buf, r + 1);
+        pos += r;
+
+        if (r < readsiz) {
+            break;
+        }
+    }
+    
+    int ret = vsscanf(total, fmt, ap);
+    free(total);
+    free(buf);
+    return ret;
+}
+
+int scanf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = crt_vdscanf(0, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 int printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int n = crt_vdprintf_sys(1, fmt, ap);
+    int n = crt_vdprintf(1, fmt, ap);
     va_end(ap);
     return n;
 }
